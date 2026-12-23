@@ -93,7 +93,27 @@ if(BLUEFS_BUILD_TESTS)
   target_include_directories(bluefs_test PRIVATE ${BLUEFS_GTEST_DIR})
   target_link_libraries(bluefs_test PRIVATE ${BLUEFS_TEST_LIBRARY})
   add_test(NAME bluefs_test COMMAND bluefs_test)
+
+  # The tests of bluefs-tool call its commands in-process.
+  add_executable(bluefs_tool_test
+    test/bluefs_tool_test.cc
+    tools/bluefs_tool.cc
+    ${BLUEFS_GTEST_DIR}/gtest/gtest-all.cc
+    ${BLUEFS_GTEST_DIR}/gtest/gtest_main.cc)
+  target_include_directories(bluefs_tool_test PRIVATE ${BLUEFS_GTEST_DIR})
+  target_link_libraries(bluefs_tool_test PRIVATE ${BLUEFS_TEST_LIBRARY})
+  add_test(NAME bluefs_tool_test COMMAND bluefs_tool_test)
 endif()
+
+# bluefs-tool: the offline commands for a BlueFS volume (tools/bluefs_tool.cc).
+if(BLUEFS_BUILD_SHARED)
+  set(BLUEFS_TOOL_LIBRARY bluefs)
+else()
+  set(BLUEFS_TOOL_LIBRARY bluefs_static)
+endif()
+add_executable(bluefs_tool tools/bluefs_tool.cc tools/bluefs_tool_main.cc)
+set_target_properties(bluefs_tool PROPERTIES OUTPUT_NAME bluefs-tool)
+target_link_libraries(bluefs_tool PRIVATE ${BLUEFS_TOOL_LIBRARY})
 
 include(GNUInstallDirs)
 install(TARGETS ${BLUEFS_TARGETS}

@@ -980,6 +980,15 @@ public:
                        bluefs_shared_alloc_context_t* _shared_alloc = nullptr);
   bool bdev_support_label(unsigned id);
   BlockDevice* get_block_device(unsigned bdev) const;
+  /// The space allocator of a device, or null if the device is not present.
+  /// The allocator is owned by BlueFS.
+  Allocator* get_allocator(unsigned bdev) const;
+  /// Makes the next `count` reads return zeros, to exercise the check that
+  /// rereads an all-zero page. Ceph reaches this through the admin socket
+  /// command "bluefs debug_inject_read_zeros".
+  void debug_inject_read_zeros(uint64_t count = 1) {
+    inject_read_zeros += count;
+  }
 
   void expand_device(unsigned devid, uint64_t new_size, uint64_t old_size);
 

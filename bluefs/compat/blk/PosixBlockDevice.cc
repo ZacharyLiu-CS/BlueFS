@@ -280,6 +280,22 @@ int PosixBlockDevice::open(const std::string& p) {
   return 0;
 }
 
+int PosixBlockDevice::refresh_size() {
+  if (fd_buffered < 0) {
+    return -ENODEV;
+  }
+  const uint64_t bytes = device_size(fd_buffered, is_block_device);
+  if (bytes < block_size) {
+    return -EINVAL;
+  }
+  const uint64_t new_size = bytes - bytes % block_size;
+  if (new_size != size) {
+    dout(1) << __func__ << " size " << byte_u_t(size) << " -> " << byte_u_t(new_size) << dendl;
+    size = new_size;
+  }
+  return 0;
+}
+
 void PosixBlockDevice::close() {
   if (fd_buffered >= 0) {
     ::close(fd_buffered);

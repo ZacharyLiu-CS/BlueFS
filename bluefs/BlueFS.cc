@@ -613,6 +613,13 @@ BlockDevice* BlueFS::get_block_device(unsigned id) const
   return nullptr;
 }
 
+Allocator* BlueFS::get_allocator(unsigned id) const
+{
+  if (id < alloc.size() && alloc[id])
+    return alloc[id];
+  return nullptr;
+}
+
 void BlueFS::handle_discard(unsigned id, interval_set<uint64_t>& to_release)
 {
   dout(10) << __func__ << " bdev " << id << dendl;
@@ -1416,7 +1423,15 @@ int BlueFS::_check_allocations(const bluefs_fnode_t& fnode,
     auto id = e.bdev;
     bool fail = false;
     ceph_assert(id < MAX_BDEV);
-    ceph_assert(bdev[id]);
+    if (!bdev[id]) {
+      // Ceph asserts here: BlueStore always attaches every device of the
+      // volume. A caller of this module names the devices itself, and a
+      // device it left out is a mistake to report, not to crash on.
+      derr << __func__ << " " << op_name << " extent " << int(e.bdev) << ": 0x"
+           << std::hex << e.offset << "~" << e.length << std::dec
+           << " is on a device that is not present" << dendl;
+      return -ENODEV;
+    }
     // let's use minimal allocation unit we can have
     auto alloc_unit = bdev[id]->get_block_size();
 

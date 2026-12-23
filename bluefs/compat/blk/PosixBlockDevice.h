@@ -48,6 +48,9 @@ class PosixBlockDevice : public BlockDevice {
   int open(const std::string& path) override;
   void close() override;
 
+  // Re-reads the size of the device after it has grown.
+  int refresh_size() override;
+
  private:
   // Writes one segment of `bl` at `off`. Returns the number of bytes
   // written or a negative errno.

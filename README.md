@@ -17,8 +17,9 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build -j
 ```
 
-This produces `build/libbluefs.so`, `build/libbluefs.a` and the test binary
-`build/bluefs_test`. A C++20 compiler and pthreads are all that is needed;
+This produces `build/libbluefs.so`, `build/libbluefs.a`, the command-line
+tool `build/bluefs-tool` and the test binaries `build/bluefs_test` and
+`build/bluefs_tool_test`. A C++20 compiler and pthreads are all that is needed;
 there is no dependency on Boost or fmt. The options are
 
 | Option | Default | Effect |
@@ -58,6 +59,51 @@ They can be appended to and read sequentially or at random offsets; they
 cannot be rewritten in place, truncated beyond what has been flushed, or
 hard-linked. The metadata of all files is kept in one journal, which BlueFS
 replays at mount.
+
+## Command-line tool
+
+`bluefs-tool` runs the commands that Ceph's `ceph-bluestore-tool` and its
+admin socket offer for BlueFS. It works on a volume that no BlueFS has open:
+a device is locked while one has it.
+
+```sh
+bluefs-tool --dev /path/to/main [--db-dev <path>] [--wal-dev <path>] <command>
+```
+
+The devices are named by their role, because this module has no device
+labels: `--dev` is the main device, `--db-dev` a dedicated DB device and
+`--wal-dev` a dedicated WAL device.
+
+| Command | What it does |
+| --- | --- |
+| `bluefs-super-dump`, `bluefs-log-dump` | print the superblock, print the journal one transaction per line; neither mounts the volume |
+| `bluefs-files`, `bluefs-stats`, `bluefs-stats-reset`, `bluefs-device-info`, `bluefs-spillover-cleaner-stats`, `bluefs-bdev-sizes` | the admin socket commands of the same names, and the tool's `bluefs-stats` and `bluefs-bdev-sizes` |
+| `free-dump`, `free-score`, `free-fragmentation`, `free-fragmentation-histogram` | an allocator's free extents and fragmentation; `--allocator bluefs-db` or `bluefs-wal` picks one |
+| `fsck` | mount the volume and run BlueFS's checks, which are the ones mount performs |
+| `bluefs-export --out-dir <dir>` | copy the files to a directory |
+| `bluefs-import --input-file <file> --dest-file <dir/name>` | write a file into the volume; an existing file is replaced |
+| `bluefs-bdev-expand` | mount the volume and print the size of each device |
+| `bluefs-bdev-new-db`, `bluefs-bdev-new-wal` `--dev-target <path> [--size <bytes>]` | add a DB or WAL device |
+| `bluefs-bdev-migrate --devs-source <path>... --dev-target <path>` | move the files off a device, to one the volume has or to a new one |
+| `revert-wal-to-plain` | rewrite the files in `db.wal` that use the envelope format as plain files |
+
+Any BlueFS setting can be given by its Ceph name, for example
+`--bluefs_replay_recovery=true`; `fsck` with that setting and
+`--bluefs_replay_recovery_disable_compact=true` is the journal rescue of
+Ceph's documentation, which only applies to a journal too large to read.
+
+The commands that only read unmount the volume without compacting its
+journal, so they do not write to it. `bluefs-bdev-expand` has nothing to
+change: a volume uses the whole device it is mounted on, so a device that
+has grown is picked up at the next mount. A device that grows while BlueFS
+has it open is a different case, for the application: `refresh_size()` on
+the block device, then `BlueFS::expand_device()`.
+
+What is not here is what belongs to BlueStore rather than to BlueFS: the
+device labels (`show-label`, `set-label-key`, `create-bdev-labels`),
+BlueStore's own `fsck`, `repair` and `quick-fix`, and the tools built on
+them. The `fsck` of this tool is BlueFS's, which checks a volume by mounting
+it and has nothing to repair.
 
 ## Using it from RocksDB
 
@@ -114,7 +160,8 @@ and the Photon read route are not connected to BlueFS.
 | `bluefs/BlueFS.{h,cc}`, `bluefs_types.{h,cc}` | BlueFS and the structures it keeps in its metadata log |
 | `bluefs/Allocator.{h,cc}`, `AllocatorBase.{h,cc}`, `StupidAllocator.{h,cc}` | The space allocator BlueFS uses for each device |
 | `bluefs/compat/` | Stand-ins for the parts of Ceph that BlueFS uses: buffer lists, encoding, logging, configuration, counters, threads, and the block device |
-| `test/bluefs_test.cc` | The tests |
+| `tools/bluefs_tool.{h,cc}`, `tools/bluefs_tool_main.cc` | `bluefs-tool`, the commands for a BlueFS volume |
+| `test/bluefs_test.cc`, `test/bluefs_tool_test.cc`, `test/bluefs_test_util.h` | The tests |
 | `third_party/gtest-1.8.1/` | Google Test, for the tests only |
 
 `bluefs/compat/` keeps the names and the directory layout of the Ceph files
@@ -157,6 +204,17 @@ which serves a regular file or a block device through POSIX I/O.
 * There is no support for SPDK devices, for BlueStore's device labels, or
   for the device metadata and alerts BlueStore collects.
 
+**Devices without labels.** The caller names the devices, so BlueFS reports
+a file that lies on a device it was not given (`-ENODEV`) where Ceph asserts.
+And nothing marks a device as replaced: a device a volume no longer uses
+keeps its old superblock and data, and opening the volume with the old set
+of devices can succeed against that stale state. A volume has to be opened
+with the devices it was last written with.
+
+Three additions to the Ceph interfaces serve the tools: `BlueFS::get_allocator()`,
+`BlueFS::debug_inject_read_zeros()` (the admin socket command of the same
+name) and `PosixBlockDevice::refresh_size()`.
+
 **Allocator.** Only Ceph's "stupid" allocator is ported, and
 `bluefs_allocator` defaults to it; Ceph's default is "hybrid".
 
@@ -183,34 +241,32 @@ warning flags. The files written for the port follow RocksDB's format.
 ## Not ported
 
 BlueStore itself is not here: nothing mounts a BlueStore volume, reads its
-labels, or shares an allocator with it. Neither is Ceph's offline tool
-(`ceph-bluestore-tool`) or `ceph-volume`: their BlueFS commands are built
-on BlueStore's labels, metadata and admin socket. What those commands call
-is here, as methods of `BlueFS`: `super_dump()`, `log_dump()`, `fsck()`,
-`dump_block_extents()`, `dump_perf_counters()`, `readdir()`, `stat()`,
-`expand_device()`, `prepare_new_device()`, `device_migrate_to_new()`,
-`device_migrate_to_existing()` and `revert_wal_to_plain()`. There is no
-command-line tool in this repository yet.
+labels, or shares an allocator with it. `ceph-bluestore-tool` and
+`ceph-volume` are not either; `bluefs-tool` covers the BlueFS commands of
+the first, and the second is a wrapper around BlueStore's device commands.
 
 There is no repair. As in Ceph, `fsck()` returns 0: the checks are the ones
 mount performs (the superblock's and the journal's checksums, the
 consistency of the allocation records, and the layout), and a superblock or
 journal that fails its checksum cannot be recovered.
 
-The code for several of BlueFS's features is compiled but has no test here:
-the WAL envelope mode, moving files between devices, the spillover cleaner
-thread, and layouts with separate WAL, DB and slow devices.
+The code for several of BlueFS's features has no test of its own here: the
+WAL envelope mode beyond `revert-wal-to-plain`, the spillover cleaner
+thread, and the journal rescue.
 
 ## Tests
 
 ```sh
-./build/bluefs_test
+./build/bluefs_test && ./build/bluefs_tool_test
 ```
 
-The tests cover the buffer list and the encoding, and BlueFS on a
-file-backed device: writing and reading, renames, locks, a device in use,
-unmounting and mounting again, replaying the journal after a crash, journal
-compaction, and unbuffered I/O. They create their files in
+The tests of the module cover the buffer list and the encoding, and BlueFS
+on a file-backed device: writing and reading, renames, locks, a device in
+use, unmounting and mounting again, replaying the journal after a crash,
+journal compaction, unbuffered I/O, and a device that grows while BlueFS
+has it open. The tests of the tool run each of its commands on a volume
+with a known content, and add, remove and migrate devices. They create
+their files in
 `tmp-bluefs-test-*` directories under the directory the binary is started
 in, or under `BLUEFS_TEST_TMPDIR` when that is set, and remove them
 afterwards.
