@@ -1,0 +1,14 @@
+# Build output
+build/
+cmake-build-*/
+
+# Temporary directories and files (see the workspace rules: tmp-xxxx)
+tmp-*/
+
+# Build artifacts
+*.o
+*.d
+*.a
+*.so
+*.so.*
+compile_commands.json
