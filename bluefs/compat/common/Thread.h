@@ -1,6 +1,20 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+// Kept as upstream Ceph has it. The pragmas keep it warning-free under RocksDB's warning flags:
+// -Wshadow for constructor parameters named like the members they initialise,
+// -Wdeprecated-copy for a Ceph type with a copy constructor but no copy
+// assignment, -Wunused-parameter for the parameters an interface defines
+// that are not used here, and -Wimplicit-fallthrough for switch statements
+// that deliberately fall through.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wshadow"
+#pragma GCC diagnostic ignored "-Wdeprecated-copy"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#endif
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -26,8 +40,8 @@
 #include <pthread.h>
 #include <sys/types.h>
 
-#include "include/ceph_assert.h"
-#include "include/compat.h"
+#include "../include/ceph_assert.h"
+#include "../include/compat.h"
 
 extern pid_t ceph_gettid();
 
@@ -81,4 +95,8 @@ std::thread make_named_thread(std::string_view n,
 				   std::forward<Args>(args)...);
 		     }, std::forward<Fun>(fun), std::forward<Args>(args)...);
 }
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
 #endif

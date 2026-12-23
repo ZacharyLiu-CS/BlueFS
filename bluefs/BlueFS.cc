@@ -1,30 +1,52 @@
+//  Copyright (c) 2004-2010 by Sage Weil <sage@newdream.net> and Ceph contributors
+//  This file is part of the BlueFS port from Ceph (see bluefs/README.md) and is
+//  licensed under the GNU Lesser General Public License version 2.1 or, at your
+//  option, version 3 (bluefs/COPYING-LGPL2.1, bluefs/COPYING-LGPL3).
+//
+// Ported from Ceph's os/bluestore/BlueFS.cc. See bluefs/README.md for the changes
+// made for the port.
+//
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+// Ceph's code, changed only as bluefs/README.md describes. The pragmas keep it warning-free under RocksDB's warning flags:
+// -Wshadow for constructor parameters named like the members they initialise,
+// -Wdeprecated-copy for a Ceph type with a copy constructor but no copy
+// assignment, -Wunused-parameter for the parameters an interface defines
+// that are not used here, and -Wimplicit-fallthrough for switch statements
+// that deliberately fall through.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wshadow"
+#pragma GCC diagnostic ignored "-Wdeprecated-copy"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#endif
+
 #include <asm-generic/errno-base.h>
 #include <chrono>
-#include <fmt/compile.h>
-#include "boost/algorithm/string.hpp" 
-#include "bluestore_common.h"
+#include <iostream>
+#include "compat/os/bluestore/bluestore_common.h"
+#include "compat/include/string_utils.h"
 #include "BlueFS.h"
 
-#include "common/Clock.h" // for ceph_clock_now()
-#include "common/debug.h"
-#include "common/errno.h"
-#include "common/JSONFormatter.h"
-#include "common/perf_counters.h"
+#include "compat/common/Clock.h" // for ceph_clock_now()
+#include "compat/common/debug.h"
+#include "compat/common/errno.h"
+#include "compat/common/JSONFormatter.h"
+#include "compat/common/perf_counters.h"
 #include "Allocator.h"
-#include "include/buffer_fwd.h"
-#include "include/ceph_assert.h"
-#include "include/intarith.h"
-#include "include/stringify.h"
-#include "common/admin_socket.h"
-#include "os/bluestore/bluefs_types.h"
+#include "compat/include/buffer_fwd.h"
+#include "compat/include/ceph_assert.h"
+#include "compat/include/intarith.h"
+#include "compat/include/stringify.h"
+#include "compat/common/admin_socket.h"
+#include "bluefs_types.h"
 
 #ifdef WITH_CRIMSON
 #include "crimson/common/perf_counters_collection.h"
 #else
-#include "common/perf_counters_collection.h"
+#include "compat/common/perf_counters_collection.h"
 #endif
 
 #include <shared_mutex> // for std::shared_lock
@@ -1385,7 +1407,7 @@ int BlueFS::_open_super()
 }
 
 int BlueFS::_check_allocations(const bluefs_fnode_t& fnode,
-  boost::dynamic_bitset<uint64_t>* used_blocks,
+  ceph_compat::dynamic_bitset<uint64_t>* used_blocks,
   bool is_alloc, //true when allocating, false when deallocating
   const char* op_name)
 {
@@ -1405,7 +1427,7 @@ int BlueFS::_check_allocations(const bluefs_fnode_t& fnode,
     }
 
     apply_for_bitset_range(e.offset, e.length, alloc_unit, used_blocks[id],
-      [&](uint64_t pos, boost::dynamic_bitset<uint64_t> &bs) {
+      [&](uint64_t pos, ceph_compat::dynamic_bitset<uint64_t> &bs) {
 	if (is_alloc == bs.test(pos)) {
 	  fail = true;
 	} else {
@@ -1464,7 +1486,7 @@ int BlueFS::_replay(bool noop, bool to_stdout)
 
   bool seen_recs = false;
 
-  boost::dynamic_bitset<uint64_t> used_blocks[MAX_BDEV];
+  ceph_compat::dynamic_bitset<uint64_t> used_blocks[MAX_BDEV];
   bool check_allocations = cct->_conf->bluefs_log_replay_check_allocations;
 
   if (!noop) {
@@ -2462,7 +2484,7 @@ int BlueFS::revert_wal_to_plain()
   string wal_dir("db.wal");
   auto dir_it = nodes.dir_map.find(wal_dir);
   if (dir_it == nodes.dir_map.end()) {
-    dout(5) << fmt::format("{} No files needed to move", __func__) << dendl;
+    dout(5) << __func__ << " No files needed to move" << dendl;
     return 0;
   }
 
@@ -2472,9 +2494,9 @@ int BlueFS::revert_wal_to_plain()
     if(file->envelope_mode()) {
       revert_wal_to_plain(wal_dir, file_name);
       sync_metadata(true);
-      dout(10) << __func__ << fmt::format(" {} envelope mode=>plain mode", file_name) << dendl;
+      dout(10) << __func__ << " " << file_name << " envelope mode=>plain mode" << dendl;
     } else {
-      dout(10) << __func__ << fmt::format(" {} in plain mode", file_name) << dendl;
+      dout(10) << __func__ << " " << file_name << " in plain mode" << dendl;
     }
   }
 
@@ -2484,7 +2506,7 @@ int BlueFS::revert_wal_to_plain()
   ceph_assert(!log.uses_envelope_mode);
   _write_super(BDEV_DB);
 
-  dout(5) << fmt::format("{} success moving data", __func__) << dendl;
+  dout(5) << __func__ << " success moving data" << dendl;
 
   return 0;
 }
@@ -2657,17 +2679,21 @@ int64_t BlueFS::_read_random(
 std::ostream& operator<<(
   std::ostream& out,
   const BlueFS::File::envelope_t& w) {
-  out << fmt::format("[wal:{:#x}~{:x} -> file:{:#x}~{:x}/{:x}/{:x}]",
-      w.content_offset, w.content_length,
-      w.file_offset, w.head_len, w.content_length, w.tail_len);
-  return out;
+  std::ostringstream ss;
+  ss << "[wal:0x" << std::hex << w.content_offset << "~" << w.content_length
+     << " -> file:0x" << w.file_offset << "~" << w.head_len << "/" << w.content_length
+     << "/" << w.tail_len << "]";
+  return out << ss.str();
 }
 
 std::ostream& operator<<(
   std::ostream& out,
   const BlueFS::File::envelope_t::stamp_t& m) {
-  out << fmt::format("0x{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-      m.v[0], m.v[1], m.v[2], m.v[3], m.v[4], m.v[5], m.v[6], m.v[7]);
+  static const char* const hex_digits = "0123456789abcdef";
+  out << "0x";
+  for (auto byte : m.v) {
+    out << hex_digits[byte >> 4] << hex_digits[byte & 0xf];
+  }
   return out;
 }
 
@@ -2815,19 +2841,20 @@ int64_t BlueFS::_read_envmode(
       break;
     }
     if (readable < 0) {
-      dout(10) << fmt::format("{} invalid wal flush", __func__) << dendl;
+      dout(10) << __func__ << " invalid wal flush" << dendl;
       break;
     }
     readable = std::min(uint64_t(readable), off_req + len_req - off);
-    dout(20) << fmt::format("{} wal:{:#x}~{:#x} -> file:{:#x}~{:#x}/{:#x}/{:#x}",
-      __func__, fl.content_offset, fl.content_length, fl.file_offset, fl.head_len, fl.content_length, fl.tail_len) << dendl;
+    dout(20) << __func__ << " wal:0x" << std::hex << fl.content_offset << "~" << fl.content_length
+             << " -> file:0x" << fl.file_offset << "~" << fl.head_len << "/" << fl.content_length
+             << "/" << fl.tail_len << std::dec << dendl;
     ceph_assert(fl.content_offset <= off && off < fl.content_offset + fl.content_length);
     uint64_t file_off = fl.file_offset + fl.head_len + (off - fl.content_offset);
     bufferlist res;
     r = _read(h, file_off, readable, outbl ? &res : nullptr,
               out ? out + (off - off_req) : nullptr);
     if (r < 0) {
-      dout(10) << fmt::format("{} read failed with {:#d}", __func__, r) << dendl;
+      dout(10) << __func__ << " read failed with " << r << dendl;
       break;
     }
     if (outbl) {
@@ -4889,7 +4916,7 @@ int BlueFS::open_for_write(
   dout(20) << __func__ << " mapping " << dirname << "/" << filename
     << " vsel_hint " << file->vselector_hint << dendl;
   *h = _create_writer(file);
-  if (boost::algorithm::ends_with(filename, ".log")) {
+  if (ceph_compat::ends_with(filename, ".log")) {
     if (conf_wal_envelope_mode) {
       file->fnode.encoding = ENVELOPE;
       file->envelopes_indexed = false;
@@ -4900,7 +4927,7 @@ int BlueFS::open_for_write(
     if (logger && !overwrite) {
       logger->inc(l_bluefs_files_written_wal);
     }
-  } else if (boost::algorithm::ends_with(filename, ".sst")) {
+  } else if (ceph_compat::ends_with(filename, ".sst")) {
     (*h)->writer_type = BlueFS::WRITER_SST;
     if (logger) {
       logger->inc(l_bluefs_files_written_sst);
@@ -4924,7 +4951,7 @@ int BlueFS::open_for_write(
 
 BlueFS::FileWriter *BlueFS::_create_writer(FileRef f)
 {
-  FileWriter *w = new FileWriter(f, super.block_size);
+  FileWriter *w = new FileWriter(f, super.block_size, cct->_conf->bluefs_alloc_size);
   for (unsigned i = 0; i < MAX_BDEV; ++i) {
     if (bdev[i]) {
       w->iocv[i] = new IOContext(cct, NULL);
@@ -5763,9 +5790,9 @@ void* OriginalVolumeSelector::get_hint_by_dir(std::string_view dirname) const {
     // match up with bluestore.  the slow device is always the second
     // one (when a dedicated block.db device is present and used at
     // bdev 0).  the wal device is always last.
-    if (boost::algorithm::ends_with(dirname, ".slow") && slow_total) {
+    if (ceph_compat::ends_with(dirname, ".slow") && slow_total) {
       res = BlueFS::BDEV_SLOW;
-    } else if (boost::algorithm::ends_with(dirname, ".wal") && wal_total) {
+    } else if (ceph_compat::ends_with(dirname, ".wal") && wal_total) {
       res = BlueFS::BDEV_WAL;
     }
   }
@@ -5823,7 +5850,7 @@ uint64_t RocksDBBlueFSVolumeSelector::get_effective_extra() const {
 uint8_t RocksDBBlueFSVolumeSelector::select_prefer_bdev(void* h) {
   ceph_assert(h != nullptr);
   uint64_t hint = reinterpret_cast<uint64_t>(h);
-  if (g_ceph_context->_conf->bluefs_debug_force_slow) {
+  if (force_slow) {
     if (hint != LEVEL_LOG) {
       return BlueFS::BDEV_SLOW;
     }
@@ -5871,10 +5898,10 @@ void* RocksDBBlueFSVolumeSelector::get_hint_by_dir(std::string_view dirname) con
     // match up with bluestore.  the slow device is always the second
     // one (when a dedicated block.db device is present and used at
     // bdev 0).  the wal device is always last.
-    if (boost::algorithm::ends_with(dirname, ".slow")) {
+    if (ceph_compat::ends_with(dirname, ".slow")) {
       res = LEVEL_SLOW;
     }
-    else if (boost::algorithm::ends_with(dirname, ".wal")) {
+    else if (ceph_compat::ends_with(dirname, ".wal")) {
       res = LEVEL_WAL;
     }
   }
@@ -6004,3 +6031,7 @@ bool RocksDBBlueFSVolumeSelector::compare(BlueFSVolumeSelector* other) {
 }
 
 // =======================================================
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif

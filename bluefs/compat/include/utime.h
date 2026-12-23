@@ -1,6 +1,20 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
 // vim: ts=8 sw=2 sts=2 expandtab
 
+// Kept as upstream Ceph has it. The pragmas keep it warning-free under RocksDB's warning flags:
+// -Wshadow for constructor parameters named like the members they initialise,
+// -Wdeprecated-copy for a Ceph type with a copy constructor but no copy
+// assignment, -Wunused-parameter for the parameters an interface defines
+// that are not used here, and -Wimplicit-fallthrough for switch statements
+// that deliberately fall through.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wshadow"
+#pragma GCC diagnostic ignored "-Wdeprecated-copy"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#endif
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -16,6 +30,7 @@
 #ifndef CEPH_UTIME_H
 #define CEPH_UTIME_H
 
+#include <list>
 #include <math.h>
 #include <sys/time.h>
 #include <time.h>
@@ -24,10 +39,10 @@
 #include <seastar/core/lowres_clock.hh>
 #endif
 
-#include "common/ceph_time.h"
-#include "include/denc.h"
-#include "include/encoding.h" // for WRITE_CLASS_ENCODER()
-#include "include/rados.h" // for struct ceph_timespec
+#include "../common/ceph_time.h"
+#include "denc.h"
+#include "encoding.h" // for WRITE_CLASS_ENCODER()
+#include "rados.h" // for struct ceph_timespec
 
 #include <iosfwd>
 
@@ -361,4 +376,8 @@ inline std::string utimespan_str(const utime_t& age) {
   return ceph::timespan_str(age_ts);
 }
 
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
 #endif

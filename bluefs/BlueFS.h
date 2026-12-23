@@ -1,5 +1,27 @@
+//  Copyright (c) 2004-2010 by Sage Weil <sage@newdream.net> and Ceph contributors
+//  This file is part of the BlueFS port from Ceph (see bluefs/README.md) and is
+//  licensed under the GNU Lesser General Public License version 2.1 or, at your
+//  option, version 3 (bluefs/COPYING-LGPL2.1, bluefs/COPYING-LGPL3).
+//
+// Ported from Ceph's os/bluestore/BlueFS.h. See bluefs/README.md for the changes
+// made for the port.
+//
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
+
+// Ceph's code, changed only as bluefs/README.md describes. The pragmas keep it warning-free under RocksDB's warning flags:
+// -Wshadow for constructor parameters named like the members they initialise,
+// -Wdeprecated-copy for a Ceph type with a copy constructor but no copy
+// assignment, -Wunused-parameter for the parameters an interface defines
+// that are not used here, and -Wimplicit-fallthrough for switch statements
+// that deliberately fall through.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wshadow"
+#pragma GCC diagnostic ignored "-Wdeprecated-copy"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#endif
 
 #ifndef CEPH_OS_BLUESTORE_BLUEFS_H
 #define CEPH_OS_BLUESTORE_BLUEFS_H
@@ -9,18 +31,17 @@
 #include <limits>
 
 #include "bluefs_types.h"
-#include "blk/BlockDevice.h"
+#include "compat/blk/BlockDevice.h"
 
-#include "common/RefCountedObj.h"
-#include "common/ceph_context.h"
-#include "global/global_context.h"
-#include "include/byteorder.h"
-#include "include/ceph_hash.h"
-#include "include/common_fwd.h"
+#include "compat/common/RefCountedObj.h"
+#include "compat/common/ceph_context.h"
+#include "compat/include/byteorder.h"
+#include "compat/include/ceph_hash.h"
+#include "compat/include/common_fwd.h"
 
-#include "boost/intrusive/list.hpp"
-#include "boost/dynamic_bitset.hpp"
-#include "include/hash.h"
+#include "compat/include/dynamic_bitset.h"
+#include "compat/include/hash.h"
+#include "compat/include/intrusive_list.h"
 
 class Allocator;
 
@@ -347,7 +368,7 @@ public:
     bool locked;
     bool deleted;
     bool is_dirty;
-    boost::intrusive::list_member_hook<> dirty_item;
+    ceph_compat::list_member_hook dirty_item;
 
     std::atomic_int num_readers, num_writers;
     std::atomic_int num_reading;
@@ -395,12 +416,7 @@ public:
   };
   using FileRef = ceph::ref_t<File>;
 
-  typedef boost::intrusive::list<
-      File,
-      boost::intrusive::member_hook<
-        File,
-	boost::intrusive::list_member_hook<>,
-	&File::dirty_item> > dirty_file_list_t;
+  typedef ceph_compat::list<File, &File::dirty_item> dirty_file_list_t;
 
   struct Dir : public RefCountedObject {
     MEMPOOL_CLASS_HELPERS();
@@ -459,7 +475,10 @@ public:
     std::array<IOContext*,MAX_BDEV> iocv; ///< for each bdev
     std::array<bool, MAX_BDEV> dirty_devs;
 
-    FileWriter(FileRef f, unsigned super_block_size)
+    // The port passes the writer's buffer size in, from the configuration
+    // of the BlueFS that creates the writer; Ceph reads it from the
+    // process-wide configuration here.
+    FileWriter(FileRef f, unsigned super_block_size, uint64_t alloc_size)
       : file(std::move(f))
       , super_block_size(super_block_size)
       , buffer_appender(buffer.get_page_aligned_appender(
@@ -467,7 +486,7 @@ public:
         // must not truncate to 0 pages, or refill() allocates nothing and
         // append_hole() falls back to an unaligned buffer
         p2roundup<uint64_t>(
-          std::max<uint64_t>(g_conf()->bluefs_alloc_size, 2 * super_block_size),
+          std::max<uint64_t>(alloc_size, 2 * super_block_size),
           CEPH_PAGE_SIZE) / CEPH_PAGE_SIZE))
       , envelope_head_filler() {
       ++file->num_writers;
@@ -816,7 +835,7 @@ private:
   int _open_super();
   int _write_super(int dev);
   int _check_allocations(const bluefs_fnode_t& fnode,
-    boost::dynamic_bitset<uint64_t>* used_blocks,
+    ceph_compat::dynamic_bitset<uint64_t>* used_blocks,
     bool is_alloc, //true when allocating, false when deallocating
     const char* op_name);
   int _verify_alloc_granularity(
@@ -1278,6 +1297,9 @@ class RocksDBBlueFSVolumeSelector : public BlueFSVolumeSelector
   uint64_t level_base = 0;
   uint64_t level_multiplier = 0;
   bool new_pol = false;
+  // bluefs_debug_force_slow, as it was when update_from_config() last ran.
+  // The port keeps it here: unlike Ceph it has no process-wide configuration.
+  bool force_slow = false;
   size_t extra_level = 0;
   enum {
     OLD_POLICY,
@@ -1308,6 +1330,7 @@ public:
 
   void update_from_config(CephContext* cct) override
   {
+    force_slow = cct->_conf->bluefs_debug_force_slow;
     if (!new_pol) {
       return;
     }
@@ -1490,4 +1513,8 @@ public:
  * 
  * Claim: Deadlock is possible IFF graph contains cycles.
  */
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
 #endif

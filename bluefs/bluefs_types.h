@@ -1,5 +1,27 @@
+//  Copyright (c) 2004-2010 by Sage Weil <sage@newdream.net> and Ceph contributors
+//  This file is part of the BlueFS port from Ceph (see bluefs/README.md) and is
+//  licensed under the GNU Lesser General Public License version 2.1 or, at your
+//  option, version 3 (bluefs/COPYING-LGPL2.1, bluefs/COPYING-LGPL3).
+//
+// Ported from Ceph's os/bluestore/bluefs_types.h. See bluefs/README.md for the changes
+// made for the port.
+//
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
+
+// Ceph's code, changed only as bluefs/README.md describes. The pragmas keep it warning-free under RocksDB's warning flags:
+// -Wshadow for constructor parameters named like the members they initialise,
+// -Wdeprecated-copy for a Ceph type with a copy constructor but no copy
+// assignment, -Wunused-parameter for the parameters an interface defines
+// that are not used here, and -Wimplicit-fallthrough for switch statements
+// that deliberately fall through.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wshadow"
+#pragma GCC diagnostic ignored "-Wdeprecated-copy"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#endif
 
 #ifndef CEPH_OS_BLUESTORE_BLUEFS_TYPES_H
 #define CEPH_OS_BLUESTORE_BLUEFS_TYPES_H
@@ -7,10 +29,10 @@
 #include <optional>
 #include <ostream>
 
-#include "bluestore_types.h"
-#include "include/utime.h"
-#include "include/encoding.h"
-#include "include/denc.h"
+#include "compat/os/bluestore/bluestore_types.h"
+#include "compat/include/utime.h"
+#include "compat/include/encoding.h"
+#include "compat/include/denc.h"
 
 class bluefs_extent_t {
 public:
@@ -447,4 +469,8 @@ WRITE_CLASS_ENCODER(bluefs_transaction_t)
 
 std::ostream& operator<<(std::ostream& out, const bluefs_transaction_t& t);
 
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
 #endif
