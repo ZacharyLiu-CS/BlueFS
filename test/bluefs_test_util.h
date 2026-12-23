@@ -32,18 +32,18 @@
 // The byte of the test pattern at `pos`. The pattern depends only on the
 // position, and repeats only after 512 bytes, so that misplaced reads are
 // detected.
-char PatternByte(uint64_t pos) {
+inline char PatternByte(uint64_t pos) {
   return static_cast<char>((pos * 7 + (pos >> 8) * 13) & 0xff);
 }
 
 // Fills `buf` with the pattern for the range that starts at `offset`.
-void FillPattern(char* buf, size_t len, uint64_t offset) {
+inline void FillPattern(char* buf, size_t len, uint64_t offset) {
   for (size_t i = 0; i < len; i++) {
     buf[i] = PatternByte(offset + i);
   }
 }
 
-bool MatchesPattern(const char* buf, size_t len, uint64_t offset) {
+inline bool MatchesPattern(const char* buf, size_t len, uint64_t offset) {
   std::string expected(len, '\0');
   FillPattern(expected.data(), len, offset);
   return std::memcmp(buf, expected.data(), len) == 0;

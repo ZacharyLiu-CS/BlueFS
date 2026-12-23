@@ -86,23 +86,24 @@ if(BLUEFS_BUILD_TESTS)
   else()
     set(BLUEFS_TEST_LIBRARY bluefs_static)
   endif()
-  add_executable(bluefs_test
-    test/bluefs_test.cc
-    ${BLUEFS_GTEST_DIR}/gtest/gtest-all.cc
-    ${BLUEFS_GTEST_DIR}/gtest/gtest_main.cc)
-  target_include_directories(bluefs_test PRIVATE ${BLUEFS_GTEST_DIR})
-  target_link_libraries(bluefs_test PRIVATE ${BLUEFS_TEST_LIBRARY})
-  add_test(NAME bluefs_test COMMAND bluefs_test)
+  # bluefs_add_test(<name> <source>...)
+  function(bluefs_add_test name)
+    add_executable(${name} ${ARGN}
+      ${BLUEFS_GTEST_DIR}/gtest/gtest-all.cc
+      ${BLUEFS_GTEST_DIR}/gtest/gtest_main.cc)
+    target_include_directories(${name} PRIVATE ${BLUEFS_GTEST_DIR})
+    target_link_libraries(${name} PRIVATE ${BLUEFS_TEST_LIBRARY})
+    add_test(NAME ${name} COMMAND ${name})
+  endfunction()
 
+  bluefs_add_test(bluefs_test test/bluefs_test.cc)
   # The tests of bluefs-tool call its commands in-process.
-  add_executable(bluefs_tool_test
-    test/bluefs_tool_test.cc
-    tools/bluefs_tool.cc
-    ${BLUEFS_GTEST_DIR}/gtest/gtest-all.cc
-    ${BLUEFS_GTEST_DIR}/gtest/gtest_main.cc)
-  target_include_directories(bluefs_tool_test PRIVATE ${BLUEFS_GTEST_DIR})
-  target_link_libraries(bluefs_tool_test PRIVATE ${BLUEFS_TEST_LIBRARY})
-  add_test(NAME bluefs_tool_test COMMAND bluefs_tool_test)
+  bluefs_add_test(bluefs_tool_test test/bluefs_tool_test.cc tools/bluefs_tool.cc)
+  # The tests ported from Ceph: test_bluefs.cc, test_bluefs_ex.cc and
+  # test_bluestore_vselector.cc.
+  bluefs_add_test(bluefs_ceph_test test/bluefs_ceph_test.cc)
+  bluefs_add_test(bluefs_ex_test test/bluefs_ex_test.cc)
+  bluefs_add_test(bluefs_vselector_test test/bluefs_vselector_test.cc)
 endif()
 
 # bluefs-tool: the offline commands for a BlueFS volume (tools/bluefs_tool.cc).

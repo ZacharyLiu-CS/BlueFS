@@ -175,7 +175,12 @@ uint64_t device_block_size(int fd, bool block_device) {
       return static_cast<uint64_t>(sector_size);
     }
   }
-  return CEPH_PAGE_SIZE;
+  // The block size of a file is the 4096 of Ceph's bdev_block_size,
+  // whatever the page size of the host is. BlueFS records the block size in
+  // the superblock, creates its allocators with it and checks every
+  // allocation against it, so it is part of the format of a volume: a host
+  // with 16K or 64K pages has to write the volumes every other host writes.
+  return 4096;
 }
 
 // The value of a /sys attribute of the block device behind fd, if fd is a
@@ -325,32 +330,46 @@ int PosixBlockDevice::write(uint64_t off, ceph::buffer::list& bl, bool buffered,
   if (!buffered && fd_direct >= 0) {
     // Direct I/O needs every segment aligned to the block size, so the
     // segments are written one at a time.
+    const uint64_t align = std::max<uint64_t>(block_size, CEPH_PAGE_SIZE);
     uint64_t pos = off;
     for (const auto& segment : iov) {
       if (segment.iov_len == 0) {
         continue;
       }
       struct iovec one = segment;
-      int r = write_all(fd_direct, &one, 1, pos, hints);
-      if (is_request_rejected(r)) {
-        // The kernel turned the direct write down. If a write hint was
-        // given, the hint is the first thing to do without.
-        if (hints != 0) {
-          r = write_all(fd_direct, &one, 1, pos, 0);
-          hints_supported = r != -EOPNOTSUPP && r != -ENOTSUP;
-        }
+      // A segment the kernel would refuse for its alignment is written
+      // through the buffered descriptor. That says nothing about the
+      // device, which keeps serving the segments that are aligned.
+      const bool aligned =
+          (pos & (align - 1)) == 0 && (segment.iov_len & (align - 1)) == 0 &&
+          (reinterpret_cast<uintptr_t>(segment.iov_base) & (align - 1)) == 0;
+      int r = -EINVAL;
+      if (aligned) {
+        r = write_all(fd_direct, &one, 1, pos, hints);
         if (is_request_rejected(r)) {
-          // Without the hint the kernel still refuses: this device cannot
-          // do direct I/O after all (for example a file on a file system
-          // without O_DIRECT support). Stop offering it, and write
-          // through the buffered descriptor instead.
-          dout(1) << __func__ << " the kernel rejected a direct write ("
-                  << cpp_strerror(r) << "); not using direct I/O on this device"
-                  << dendl;
-          ::close(fd_direct);
-          fd_direct = -1;
-          r = write_all(fd_buffered, &one, 1, pos, 0);
+          // The kernel turned the direct write down. If a write hint was
+          // given, the hint is the first thing to do without.
+          if (hints != 0) {
+            r = write_all(fd_direct, &one, 1, pos, 0);
+            hints_supported = r != -EOPNOTSUPP && r != -ENOTSUP;
+          }
+          if (is_request_rejected(r)) {
+            // Without the hint the kernel still refuses: this device cannot
+            // do direct I/O after all (for example a file on a file system
+            // without O_DIRECT support). Stop offering it, and write
+            // through the buffered descriptor instead.
+            dout(1) << __func__ << " the kernel rejected a direct write ("
+                    << cpp_strerror(r) << "); not using direct I/O on this device"
+                    << dendl;
+            ::close(fd_direct);
+            fd_direct = -1;
+          }
         }
+      }
+      if (!aligned || fd_direct < 0) {
+        // This segment, and every one after it once the device has given
+        // up on direct I/O.
+        r = write_all(fd_buffered, &one, 1, pos, 0);
       }
       if (r < 0) {
         derr << __func__ << " write at " << pos
@@ -428,10 +447,12 @@ int PosixBlockDevice::read(uint64_t off, uint64_t len, ceph::buffer::list* pbl,
                            IOContext* /*ioc*/, bool buffered) {
   if (!buffered && fd_direct >= 0) {
     // Direct I/O needs the offset, the length and the buffer to be block
-    // aligned: read an aligned range into an aligned buffer and hand out
-    // the part that was asked for.
-    const uint64_t align_off = p2align(off, block_size);
-    const uint64_t align_len = round_up_to(off + len, block_size) - align_off;
+    // aligned, and the page size where that is larger than the block size:
+    // read an aligned range into an aligned buffer and hand out the part
+    // that was asked for.
+    const uint64_t align = std::max<uint64_t>(block_size, CEPH_PAGE_SIZE);
+    const uint64_t align_off = p2align(off, align);
+    const uint64_t align_len = round_up_to(off + len, align) - align_off;
     ceph::buffer::ptr buf(
         ceph::buffer::create_page_aligned(static_cast<unsigned>(align_len)));
     ssize_t r = read_some(fd_direct, align_off, align_len, buf.c_str());

@@ -18,15 +18,16 @@ cmake --build build -j
 ```
 
 This produces `build/libbluefs.so`, `build/libbluefs.a`, the command-line
-tool `build/bluefs-tool` and the test binaries `build/bluefs_test` and
-`build/bluefs_tool_test`. A C++20 compiler and pthreads are all that is needed;
+tool `build/bluefs-tool` and the test binaries `build/bluefs_test`,
+`build/bluefs_tool_test`, `build/bluefs_ceph_test`, `build/bluefs_ex_test`
+and `build/bluefs_vselector_test`. A C++20 compiler and pthreads are all that is needed;
 there is no dependency on Boost or fmt. The options are
 
 | Option | Default | Effect |
 | --- | --- | --- |
 | `BLUEFS_BUILD_SHARED` | ON | build `libbluefs.so` |
 | `BLUEFS_BUILD_STATIC` | ON | build `libbluefs.a` |
-| `BLUEFS_BUILD_TESTS` | ON | build `bluefs_test` |
+| `BLUEFS_BUILD_TESTS` | ON | build the tests |
 
 ## Using it
 
@@ -161,7 +162,8 @@ and the Photon read route are not connected to BlueFS.
 | `bluefs/Allocator.{h,cc}`, `AllocatorBase.{h,cc}`, `StupidAllocator.{h,cc}` | The space allocator BlueFS uses for each device |
 | `bluefs/compat/` | Stand-ins for the parts of Ceph that BlueFS uses: buffer lists, encoding, logging, configuration, counters, threads, and the block device |
 | `tools/bluefs_tool.{h,cc}`, `tools/bluefs_tool_main.cc` | `bluefs-tool`, the commands for a BlueFS volume |
-| `test/bluefs_test.cc`, `test/bluefs_tool_test.cc`, `test/bluefs_test_util.h` | The tests |
+| `test/bluefs_test.cc`, `test/bluefs_tool_test.cc`, `test/bluefs_test_util.h` | The tests of the module and of `bluefs-tool` |
+| `test/bluefs_ceph_test.cc`, `test/bluefs_ex_test.cc`, `test/bluefs_vselector_test.cc`, `test/bluefs_ceph_test_util.h` | The tests ported from Ceph's `test_bluefs.cc`, `test_bluefs_ex.cc` and `test_bluestore_vselector.cc` |
 | `third_party/gtest-1.8.1/` | Google Test, for the tests only |
 
 `bluefs/compat/` keeps the names and the directory layout of the Ceph files
@@ -200,6 +202,12 @@ which serves a regular file or a block device through POSIX I/O.
   thread.
 * Unbuffered I/O uses `O_DIRECT` when the kernel accepts it for the device
   and falls back to buffered I/O when it does not.
+* The block size of a file is 4096, the default of Ceph's `bdev_block_size`,
+  whatever the page size of the host is; a block device reports its logical
+  sector size. BlueFS records the block size in the superblock, creates its
+  allocators with it and checks allocations against it, so a volume does not
+  depend on the page size of the host that wrote it. An unbuffered read is
+  aligned to the larger of the block size and the page size.
 * Discard is issued only for block devices that advertise support for it.
 * There is no support for SPDK devices, for BlueStore's device labels, or
   for the device metadata and alerts BlueStore collects.
@@ -250,14 +258,14 @@ mount performs (the superblock's and the journal's checksums, the
 consistency of the allocation records, and the layout), and a superblock or
 journal that fails its checksum cannot be recovered.
 
-The code for several of BlueFS's features has no test of its own here: the
-WAL envelope mode beyond `revert-wal-to-plain`, the spillover cleaner
-thread, and the journal rescue.
+The spillover cleaner thread and the journal rescue have no test of their
+own here.
 
 ## Tests
 
 ```sh
 ./build/bluefs_test && ./build/bluefs_tool_test
+./build/bluefs_ceph_test && ./build/bluefs_ex_test && ./build/bluefs_vselector_test
 ```
 
 The tests of the module cover the buffer list and the encoding, and BlueFS
@@ -265,11 +273,28 @@ on a file-backed device: writing and reading, renames, locks, a device in
 use, unmounting and mounting again, replaying the journal after a crash,
 journal compaction, unbuffered I/O, and a device that grows while BlueFS
 has it open. The tests of the tool run each of its commands on a volume
-with a known content, and add, remove and migrate devices. They create
-their files in
-`tmp-bluefs-test-*` directories under the directory the binary is started
-in, or under `BLUEFS_TEST_TMPDIR` when that is set, and remove them
-afterwards.
+with a known content, and add, remove and migrate devices.
+
+The other three binaries are Ceph's tests for BlueFS, ported: the 49 cases
+of `test_bluefs.cc`, `test_interrupted_compaction` of `test_bluefs_ex.cc`
+and `basic` of `test_bluestore_vselector.cc`. The cases keep Ceph's names,
+so that a failure can be looked up in Ceph's tracker. What they no longer
+take from Ceph itself is listed at the top of
+`test/bluefs_ceph_test_util.h`: every test has a `CephContext` of its own,
+sets the fields of its configuration, and creates its devices in a
+temporary directory. Three of them are slow or need room:
+`BlueFS.very_large_write` and `BlueFS.very_large_write2` write 5 GB to a
+6 GB file, and `BlueFS_wal.wal_v2_check_feature` compares the time of two
+write patterns. To leave them out:
+
+```sh
+./build/bluefs_ceph_test \
+  --gtest_filter=-BlueFS.very_large_write*:BlueFS_wal.wal_v2_check_feature
+```
+
+All tests create their files in `tmp-bluefs-test-*` directories under the
+directory the binary is started in, or under `BLUEFS_TEST_TMPDIR` when that
+is set, and remove them afterwards.
 
 ## License
 

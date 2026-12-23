@@ -683,9 +683,12 @@ class CEPH_BUFFER_API list {
   // Writes the whole list to the file descriptor at its current offset.
   ssize_t write_fd(int fd) const;
 
+  // Fills `piov` with one segment per buffer of the list. Ceph's fills a
+  // fixed array of IOV_MAX segments and asserts that the list has no more;
+  // this one takes any number, and a caller that passes the segments to a
+  // single system call has to split them itself.
   template <typename VectorT>
   void prepare_iov(VectorT* piov) const {
-    ceph_assert(_num <= IOV_MAX);
     piov->resize(_num);
     unsigned n = 0;
     for (auto& p : _buffers) {
@@ -709,9 +712,10 @@ class CEPH_BUFFER_API list {
   unsigned _num = 0;
 };
 
-}  // namespace buffer
-
-}  // namespace ceph
+// The operators of the list are in its namespace, where argument-dependent
+// lookup finds them: from a template that was defined before this header was
+// included, as the assertions of Google Test are, and from a translation unit
+// that has only this header for the stream operators, which buffer.cc defines.
 
 inline bool operator==(const ceph::bufferlist& lhs, const ceph::bufferlist& rhs) {
   if (lhs.length() != rhs.length()) return false;
@@ -743,6 +747,10 @@ inline bool operator>=(const ceph::bufferlist& lhs, const ceph::bufferlist& rhs)
 std::ostream& operator<<(std::ostream& out, const ceph::buffer::ptr& bp);
 std::ostream& operator<<(std::ostream& out, const ceph::buffer::raw& r);
 std::ostream& operator<<(std::ostream& out, const ceph::buffer::list& bl);
+
+}  // namespace buffer
+
+}  // namespace ceph
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
