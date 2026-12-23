@@ -77,11 +77,13 @@ labels: `--dev` is the main device, `--db-dev` a dedicated DB device and
 
 | Command | What it does |
 | --- | --- |
+| `mkfs [--size <bytes>] [--force]` | format a new volume on the devices; a device that does not exist or is empty is created with `--size`, and one that already holds a volume is refused unless `--force` is given |
+| `ls [<dir>]`, `stat [<dir>/<name>]` | list the files with their size, mtime and use per device; the space in use on each device, or what one file uses and where |
 | `bluefs-super-dump`, `bluefs-log-dump` | print the superblock, print the journal one transaction per line; neither mounts the volume |
 | `bluefs-files`, `bluefs-stats`, `bluefs-stats-reset`, `bluefs-device-info`, `bluefs-spillover-cleaner-stats`, `bluefs-bdev-sizes` | the admin socket commands of the same names, and the tool's `bluefs-stats` and `bluefs-bdev-sizes` |
 | `free-dump`, `free-score`, `free-fragmentation`, `free-fragmentation-histogram` | an allocator's free extents and fragmentation; `--allocator bluefs-db` or `bluefs-wal` picks one |
-| `fsck` | mount the volume and run BlueFS's checks, which are the ones mount performs |
-| `bluefs-export --out-dir <dir>` | copy the files to a directory |
+| `fsck` | check the superblock and the CRC of every transaction of the journal, and look for extents that overlap and for files that no directory links; it does not mount the volume |
+| `bluefs-export --out-dir <dir> [<dir>/<name>...]` | copy the files to a directory: all of them, or the ones named, which keep the directories they have in the volume |
 | `bluefs-import --input-file <file> --dest-file <dir/name>` | write a file into the volume; an existing file is replaced |
 | `bluefs-bdev-expand` | mount the volume and print the size of each device |
 | `bluefs-bdev-new-db`, `bluefs-bdev-new-wal` `--dev-target <path> [--size <bytes>]` | add a DB or WAL device |
@@ -89,9 +91,11 @@ labels: `--dev` is the main device, `--db-dev` a dedicated DB device and
 | `revert-wal-to-plain` | rewrite the files in `db.wal` that use the envelope format as plain files |
 
 Any BlueFS setting can be given by its Ceph name, for example
-`--bluefs_replay_recovery=true`; `fsck` with that setting and
-`--bluefs_replay_recovery_disable_compact=true` is the journal rescue of
-Ceph's documentation, which only applies to a journal too large to read.
+`--bluefs_replay_recovery=true`. With
+`--bluefs_replay_recovery_disable_compact=true` it is the journal rescue of
+Ceph's documentation, which applies to a journal too large to read; it
+concerns the commands that mount the volume, not `fsck`, which reads the
+journal itself.
 
 The commands that only read unmount the volume without compacting its
 journal, so they do not write to it. `bluefs-bdev-expand` has nothing to
@@ -103,8 +107,14 @@ the block device, then `BlueFS::expand_device()`.
 What is not here is what belongs to BlueStore rather than to BlueFS: the
 device labels (`show-label`, `set-label-key`, `create-bdev-labels`),
 BlueStore's own `fsck`, `repair` and `quick-fix`, and the tools built on
-them. The `fsck` of this tool is BlueFS's, which checks a volume by mounting
-it and has nothing to repair.
+them. `fsck` has nothing to repair: it reports what it finds, and nothing
+here writes to a volume it rejects.
+
+`mkfs`, `ls`, `stat` and this `fsck` are not Ceph's. `fsck` does more than
+BlueFS's own `fsck()`, which leaves the checks to a mount: it reads the
+superblock and walks the journal itself, so that it also checks a volume a
+mount would refuse, and reports a transaction with a bad CRC that a mount
+takes for the end of the journal.
 
 ## Using it from RocksDB
 

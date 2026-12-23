@@ -26,6 +26,13 @@
 // volume and unmount it without compacting its journal, so they do not
 // write to it.
 //
+// Four commands are not Ceph's. `mkfs`, `ls` and `stat` have no counterpart
+// in ceph-bluestore-tool. `fsck` does more than BlueFS's own `fsck()`, which
+// is a stub that leaves the checks to a mount: it reads the superblock and
+// walks the journal itself, so that it verifies the CRC of every transaction
+// and reports extents that overlap and files that no directory links, also
+// in a volume that a mount would refuse or would silently cut short.
+//
 // A device that a volume no longer uses keeps its old superblock and data.
 // Nothing marks it as replaced, so opening the volume with the old set of
 // devices can succeed against that stale state. A volume has to be opened
@@ -37,6 +44,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -58,7 +66,11 @@
 #include "bluefs/bluefs_types.h"
 #include "bluefs/compat/common/errno.h"
 #include "bluefs/compat/common/types.h"
+#include "bluefs/compat/include/buffer.h"
+#include "bluefs/compat/include/interval_set.h"
 #include "bluefs/compat/include/intarith.h"
+#include "bluefs/compat/include/stringify.h"
+#include "bluefs/compat/os/bluestore/bluestore_common.h"
 
 namespace bluefs_tool {
 namespace {
@@ -68,6 +80,9 @@ struct UsageError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// The decoding functions of the types of the journal.
+using ceph::decode;
+
 const char kUsage[] =
     R"(usage: bluefs-tool [options] <command>
 
@@ -76,7 +91,15 @@ Devices (required by every command):
   --db-dev <path>       a dedicated DB device, if the volume has one
   --wal-dev <path>      a dedicated WAL device, if the volume has one
 
+Making a volume:
+  mkfs                              format a new volume on the devices; a device
+                                     that does not exist or is empty is created
+                                     with --size. --force replaces a volume
+
 Reading a volume:
+  ls [<dir>]                        list the files: size, mtime, use per device
+  stat [<dir>/<name>]               the space in use on each device, or what
+                                     one file uses and where
   bluefs-super-dump                 print the superblock
   bluefs-log-dump                   print the journal, one transaction per line
   bluefs-files                      print the files as JSON
@@ -89,12 +112,17 @@ Reading a volume:
   free-score                        print an allocator's fragmentation score as JSON
   free-fragmentation                print an allocator's fragmentation as JSON
   free-fragmentation-histogram      print an allocator's free extents by size as JSON
-  fsck                              mount the volume and run BlueFS's checks
+  fsck                              check the superblock and every transaction's
+                                     CRC, and look for extents that overlap and
+                                     for files that no directory links
 
 Copying files:
-  bluefs-export --out-dir <dir>                     copy the files to a directory
+  bluefs-export --out-dir <dir> [<dir>/<name>...]
+                                     copy the files to a directory: all of them,
+                                     or the ones named, which may also be given
+                                     as <name> alone
   bluefs-import --input-file <file> --dest-file <dir/name>
-                                                    write a file into the volume
+                                     write a file into the volume
 
 Changing the devices:
   bluefs-bdev-expand                 mount the volume and print the size of each
@@ -112,6 +140,7 @@ Other options:
   --size <bytes>         the size of a device to add, in bytes or with a K, M,
                          G or T suffix. Needed when the device does not exist
                          yet or is an empty file.
+  --force                let mkfs replace a volume that is already there
   --<setting> <value>    a BlueFS setting, by its Ceph name, for example
                          --bluefs_replay_recovery=true. See
                          bluefs/compat/common/ceph_context.h.
@@ -261,7 +290,10 @@ struct Options {
   std::vector<std::pair<std::string, std::string>> settings;
   bool debug = false;
   bool help = false;
+  bool force = false;
   std::string command;
+  // What follows the command, for the commands that take arguments.
+  std::vector<std::string> args;
   std::string out_dir;
   std::string input_file;
   std::string dest_file;
@@ -277,10 +309,11 @@ Options parse(int argc, const char* const* argv) {
   for (int i = 1; i < argc; i++) {
     const std::string arg = argv[i];
     if (arg.size() < 2 || arg.compare(0, 2, "--") != 0) {
-      if (!o.command.empty()) {
-        throw UsageError("more than one command: " + o.command + " and " + arg);
+      if (o.command.empty()) {
+        o.command = arg;
+      } else {
+        o.args.push_back(arg);
       }
-      o.command = arg;
       continue;
     }
     std::string name = arg.substr(2);
@@ -297,6 +330,10 @@ Options parse(int argc, const char* const* argv) {
     }
     if (name == "debug" && !has_value) {
       o.debug = true;
+      continue;
+    }
+    if (name == "force" && !has_value) {
+      o.force = true;
       continue;
     }
     if (!has_value) {
@@ -461,37 +498,372 @@ std::map<std::string, unsigned> current_devices(const Options& o) {
   return devices;
 }
 
-// Makes sure the path of a device to add exists: a new file of the given
-// size is created when it does not. Returns 0 or a negative errno.
-int prepare_target(const Options& o) {
-  if (o.dev_target.empty()) {
-    throw UsageError("no target device: give --dev-target");
-  }
+// Makes sure the device at `path` exists: a file that does not exist, or is
+// empty, is created with `size` bytes. Returns 0 or a negative errno.
+int prepare_device(const std::string& path, uint64_t size, bool has_size) {
   struct stat st;
-  if (::stat(o.dev_target.c_str(), &st) == 0) {
+  if (::stat(path.c_str(), &st) == 0) {
     if (S_ISBLK(st.st_mode) || (S_ISREG(st.st_mode) && st.st_size > 0)) {
       return 0;
     }
     if (!S_ISREG(st.st_mode)) {
       return -EINVAL;
     }
-    if (!o.has_size) {
-      throw UsageError(o.dev_target + " is empty: give --size");
+    if (!has_size) {
+      throw UsageError(path + " is empty: give --size");
     }
-  } else if (!o.has_size) {
-    throw UsageError(o.dev_target + " does not exist: give --size to create it");
+  } else if (!has_size) {
+    throw UsageError(path + " does not exist: give --size to create it");
   }
-  const int fd = ::open(o.dev_target.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+  const int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
   if (fd < 0) {
     return -errno;
   }
-  const int r = ::ftruncate(fd, static_cast<off_t>(o.size));
+  const int r = ::ftruncate(fd, static_cast<off_t>(size));
   ::close(fd);
   return r < 0 ? -errno : 0;
 }
 
+int prepare_target(const Options& o) {
+  if (o.dev_target.empty()) {
+    throw UsageError("no target device: give --dev-target");
+  }
+  return prepare_device(o.dev_target, o.size, o.has_size);
+}
+
+// The layout of the devices the command line names.
+bluefs_layout_t given_layout(const Options& o) {
+  bluefs_layout_t layout;
+  layout.dedicated_db = !o.db_dev.empty();
+  layout.shared_bdev = layout.dedicated_db ? BlueFS::BDEV_SLOW : BlueFS::BDEV_DB;
+  layout.dedicated_wal = !o.wal_dev.empty();
+  return layout;
+}
+
+// ---------------------------------------------------------------------------
+// Reading a volume without mounting it
+
+// Where BlueFS keeps its superblock: the second 4K block of the DB device,
+// which is what BlueFS::get_super_offset() and get_super_length() return.
+constexpr uint64_t kSuperOffset = 4096;
+constexpr uint64_t kSuperLength = 4096;
+
+// Reads the superblock from the DB device and verifies its CRC. Returns 0, or
+// -ENODATA when the device does not hold a BlueFS superblock, or -EIO when
+// the superblock is damaged.
+int read_super(BlueFS& fs, bluefs_super_t* super) {
+  BlockDevice* db = fs.get_block_device(BlueFS::BDEV_DB);
+  if (db == nullptr) {
+    return -ENODEV;
+  }
+  ceph::bufferlist bl;
+  const int r = db->read(kSuperOffset, kSuperLength, &bl, nullptr, false);
+  if (r < 0) {
+    return r;
+  }
+  try {
+    auto p = bl.cbegin();
+    decode(*super, p);
+    ceph::bufferlist encoded;
+    encoded.substr_of(bl, 0, p.get_off());
+    uint32_t expected_crc = 0;
+    decode(expected_crc, p);
+    if (encoded.crc32c(-1) != expected_crc) {
+      return -EIO;
+    }
+  } catch (const ceph::buffer::error&) {
+    return -ENODATA;
+  }
+  return 0;
+}
+
+// Reads `len` bytes at offset `off` of a file with the given extents, through
+// the devices of `fs`. Returns the number of bytes read, which is short only
+// at the end of the extents, or a negative errno.
+int64_t read_extents(BlueFS& fs, const std::vector<bluefs_extent_t>& extents,
+                     uint64_t off, uint64_t len, ceph::bufferlist* bl) {
+  uint64_t logical = 0;
+  uint64_t done = 0;
+  for (const bluefs_extent_t& e : extents) {
+    if (done >= len) {
+      break;
+    }
+    const uint64_t end = logical + e.length;
+    if (off + done < end) {
+      BlockDevice* bdev = fs.get_block_device(e.bdev);
+      if (bdev == nullptr) {
+        return -ENODEV;
+      }
+      const uint64_t skip = off + done - logical;
+      const uint64_t n = std::min<uint64_t>(e.length - skip, len - done);
+      ceph::bufferlist part;
+      const int r = bdev->read(e.offset + skip, n, &part, nullptr, true);
+      if (r < 0) {
+        return r;
+      }
+      if (part.length() != n) {
+        break;
+      }
+      bl->append(part);
+      done += n;
+    }
+    logical = end;
+  }
+  return static_cast<int64_t>(done);
+}
+
+// ---------------------------------------------------------------------------
+// Files
+
+// An extent as "db:0x1000~0x2000".
+std::string format_extent(const bluefs_extent_t& e) {
+  std::ostringstream ss;
+  ss << device_name(e.bdev) << ":0x" << std::hex << e.offset << "~" << std::dec << e.length;
+  return ss.str();
+}
+
+// The bytes of a file on each device.
+std::vector<uint64_t> device_bytes(const bluefs_fnode_t& fnode) {
+  std::vector<uint64_t> sizes(BlueFS::MAX_BDEV, 0);
+  for (const auto& extent : fnode.extents) {
+    sizes[extent.bdev] += extent.length;
+  }
+  return sizes;
+}
+
+// Calls `visit` with every file of the volume, or of the directories `dirs`
+// names when it is not empty. Returns 0 or a negative errno.
+template <typename Visitor>
+int for_each_file(BlueFS& fs, const std::vector<std::string>& dirs, Visitor&& visit) {
+  std::vector<std::string> all;
+  int r = 0;
+  if (dirs.empty()) {
+    r = fs.readdir("", &all);
+    if (r < 0) {
+      return r;
+    }
+  } else {
+    all = dirs;
+  }
+  for (const std::string& dir : all) {
+    if (dir == "." || dir == "..") {
+      continue;
+    }
+    std::vector<std::string> names;
+    r = fs.readdir(dir, &names);
+    if (r < 0) {
+      return r;
+    }
+    for (const std::string& name : names) {
+      if (name == "." || name == "..") {
+        continue;
+      }
+      BlueFS::FileReader* reader = nullptr;
+      r = fs.open_for_read(dir, name, &reader, false);
+      if (r < 0) {
+        return r;
+      }
+      visit(dir, name, reader->file->fnode);
+      delete reader;
+    }
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Making a volume
+
+int cmd_mkfs(const Options& o, std::ostream& out) {
+  Session s(o, false);
+  BlueFS& fs = s.fs();
+  for (const std::string* path : {&o.main_dev, &o.db_dev, &o.wal_dev}) {
+    if (!path->empty()) {
+      const int r = prepare_device(*path, o.size, o.has_size);
+      if (r < 0) {
+        return r;
+      }
+    }
+  }
+  int r = s.add_devices();
+  if (r < 0) {
+    return r;
+  }
+
+  // Formatting replaces whatever is on the devices.
+  bluefs_super_t super;
+  r = read_super(fs, &super);
+  if ((r == 0 || r == -EIO) && !o.force) {
+    throw UsageError(std::string("the db device already holds ") +
+                     (r == 0 ? "a BlueFS volume, uuid " + stringify(super.uuid)
+                             : std::string("a damaged BlueFS superblock")) +
+                     ": give --force to replace it");
+  }
+
+  // The journal is written to the WAL device when the volume has one, and to
+  // the DB device otherwise, and takes the log runway out of that device.
+  const unsigned log_dev = o.wal_dev.empty() ? BlueFS::BDEV_DB : BlueFS::BDEV_WAL;
+  const uint64_t reserved =
+      log_dev == BlueFS::BDEV_DB ? SUPER_RESERVED : BDEV_LABEL_BLOCK_SIZE;
+  const uint64_t needed =
+      p2roundup(s.cct()._conf.bluefs_max_log_runway + reserved, s.cct()._conf.bluefs_alloc_size);
+  const uint64_t have = fs.get_block_device_size(log_dev);
+  if (have < needed) {
+    out << "the " << device_name(log_dev) << " device has " << have
+        << " bytes; the journal needs " << needed << std::endl;
+    return -ENOSPC;
+  }
+
+  uuid_d fsid;
+  fsid.generate_random();
+  r = fs.mkfs(fsid, given_layout(o));
+  if (r < 0) {
+    return r;
+  }
+  out << "created volume " << fsid << " on " << o.main_dev;
+  if (!o.db_dev.empty()) {
+    out << ", db " << o.db_dev;
+  }
+  if (!o.wal_dev.empty()) {
+    out << ", wal " << o.wal_dev;
+  }
+  out << std::endl;
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Listing files and space
+
+int cmd_ls(const Options& o, std::ostream& out) {
+  if (o.args.size() > 1) {
+    throw UsageError("ls takes at most one directory");
+  }
+  Session s(o, true);
+  int r = s.mount();
+  if (r < 0) {
+    return r;
+  }
+  uint64_t files = 0;
+  uint64_t bytes = 0;
+  r = for_each_file(s.fs(), o.args,
+                    [&](const std::string& dir, const std::string& name,
+                        const bluefs_fnode_t& fnode) {
+                      out << dir << "/" << name << "\t" << fnode.size << "\t" << fnode.mtime
+                          << "\t";
+                      const std::vector<uint64_t> sizes = device_bytes(fnode);
+                      bool first = true;
+                      for (size_t i = 0; i < sizes.size(); i++) {
+                        if (sizes[i] > 0) {
+                          out << (first ? "" : " ") << device_name(i) << ":" << sizes[i];
+                          first = false;
+                        }
+                      }
+                      out << std::endl;
+                      ++files;
+                      bytes += fnode.size;
+                    });
+  if (r < 0) {
+    return r;
+  }
+  out << files << " files, " << bytes << " bytes" << std::endl;
+  return 0;
+}
+
+// The name of a file encoding.
+const char* encoding_name(uint8_t encoding) {
+  switch (encoding) {
+    case bluefs_node_encoding::PLAIN:
+      return "plain";
+    case bluefs_node_encoding::ENVELOPE:
+      return "envelope";
+    case bluefs_node_encoding::ENVELOPE_FIN:
+      return "envelope, closed";
+    default:
+      return "unknown";
+  }
+}
+
+int cmd_stat(const Options& o, std::ostream& out) {
+  if (o.args.size() > 1) {
+    throw UsageError("stat takes at most one file");
+  }
+  Session s(o, true);
+  int r = s.mount();
+  if (r < 0) {
+    return r;
+  }
+  BlueFS& fs = s.fs();
+  if (o.args.empty()) {
+    for (unsigned id = 0; id < BlueFS::MAX_BDEV; id++) {
+      if (fs.get_block_device(id) == nullptr) {
+        continue;
+      }
+      out << device_name(id) << ": size " << fs.get_block_device_size(id) << ", used "
+          << fs.get_used(id) << ", free " << fs.get_free(id) << std::endl;
+    }
+    out << "journal: " << fs.get_perf_counters()->get(l_bluefs_log_bytes) << " bytes"
+        << std::endl;
+    uint64_t files = 0;
+    uint64_t bytes = 0;
+    r = for_each_file(fs, {},
+                      [&](const std::string&, const std::string&, const bluefs_fnode_t& fnode) {
+                        ++files;
+                        bytes += fnode.size;
+                      });
+    if (r < 0) {
+      return r;
+    }
+    out << "files: " << files << ", " << bytes << " bytes" << std::endl;
+    return 0;
+  }
+
+  const std::string& path = o.args[0];
+  const size_t slash = path.rfind('/');
+  if (slash == std::string::npos || slash + 1 == path.size()) {
+    throw UsageError("stat takes <dir>/<name>, for example db/CURRENT");
+  }
+  BlueFS::FileReader* reader = nullptr;
+  r = fs.open_for_read(path.substr(0, slash), path.substr(slash + 1), &reader, false);
+  if (r < 0) {
+    return r;
+  }
+  const bluefs_fnode_t& fnode = reader->file->fnode;
+  out << path << ": ino " << fnode.ino << ", size " << fnode.size << ", mtime " << fnode.mtime
+      << ", allocated " << fnode.get_allocated() << ", encoding "
+      << encoding_name(fnode.encoding);
+  if (fnode.encoding != bluefs_node_encoding::PLAIN) {
+    // The size of an envelope file is its payload and the headers around it.
+    out << ", content " << fnode.content_size << " bytes";
+  }
+  out << std::endl;
+  for (const auto& e : fnode.extents) {
+    out << "  " << format_extent(e) << " (" << e.length << " bytes)" << std::endl;
+  }
+  delete reader;
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Reading a volume
+
+// Returns -ENODEV when the volume was written with a dedicated device that
+// the command line does not give. BlueFS assumes that every device of a
+// volume is attached, and a command that reads a volume without mounting it
+// would read the journal through a null pointer.
+int missing_device(const Options& o, BlueFS& fs) {
+  bluefs_super_t super;
+  if (read_super(fs, &super) != 0 || !super.memorized_layout) {
+    // Nothing to check against; the command reports what is wrong with the
+    // superblock.
+    return 0;
+  }
+  const bluefs_layout_t given = given_layout(o);
+  const bluefs_layout_t& recorded = *super.memorized_layout;
+  if ((recorded.dedicated_db && !given.dedicated_db) ||
+      (recorded.dedicated_wal && !given.dedicated_wal)) {
+    return -ENODEV;
+  }
+  return 0;
+}
 
 int cmd_super_dump(const Options& o, std::ostream&) {
   // Neither command mounts the volume: they read the superblock and the
@@ -503,7 +875,10 @@ int cmd_super_dump(const Options& o, std::ostream&) {
 
 int cmd_log_dump(const Options& o, std::ostream&) {
   Session s(o, true);
-  const int r = s.add_devices();
+  int r = s.add_devices();
+  if (r == 0) {
+    r = missing_device(o, s.fs());
+  }
   return r < 0 ? r : s.fs().log_dump();
 }
 
@@ -543,10 +918,7 @@ int cmd_files(const Options& o, std::ostream& out) {
       f->open_object_section("file");
       f->dump_int("ino", fnode.ino);
       f->dump_string("name", dir + "/" + name);
-      std::vector<uint64_t> sizes(BlueFS::MAX_BDEV, 0);
-      for (const auto& extent : fnode.extents) {
-        sizes[extent.bdev] += extent.length;
-      }
+      const std::vector<uint64_t> sizes = device_bytes(fnode);
       for (size_t i = 0; i < sizes.size(); i++) {
         if (sizes[i] > 0) {
           f->dump_int(device_name(i), sizes[i]);
@@ -728,19 +1100,475 @@ int cmd_allocator(const Options& o, std::ostream& out, AllocatorReport report) {
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Checking a volume
+
+// What fsck found. Every finding is printed as it is made, up to a limit.
+class Findings {
+ public:
+  explicit Findings(std::ostream& out) : out_(out) {}
+
+  void error(const std::string& what) {
+    ++errors_;
+    show("error: " + what);
+  }
+  void warning(const std::string& what) {
+    ++warnings_;
+    show("warning: " + what);
+  }
+
+  int errors() const { return errors_; }
+  int warnings() const { return warnings_; }
+  int hidden() const { return errors_ + warnings_ - shown_; }
+
+ private:
+  void show(const std::string& line) {
+    if (shown_ < kLimit) {
+      out_ << line << std::endl;
+      ++shown_;
+    }
+  }
+
+  static constexpr int kLimit = 100;
+  std::ostream& out_;
+  int errors_ = 0;
+  int warnings_ = 0;
+  int shown_ = 0;
+};
+
+std::string hex(uint64_t value) {
+  std::ostringstream ss;
+  ss << "0x" << std::hex << value;
+  return ss.str();
+}
+
+// The blocks of a device. Not the strict interval set, which refuses a range
+// that overlaps one it has: the journal is what fsck checks, and it may name
+// a block twice.
+using BlockSet = interval_set<uint64_t, std::map, false>;
+
+// What the journal says about a volume.
+struct JournalState {
+  std::map<uint64_t, bluefs_fnode_t> files;                     // ino -> file
+  std::map<std::string, std::map<std::string, uint64_t>> dirs;  // dir -> name -> ino
+  // Per device: the blocks a file refers to.
+  std::vector<BlockSet> owned{BlueFS::MAX_BDEV};
+};
+
+// Forgets the extents of a file.
+void release_extents(JournalState& st, const bluefs_fnode_t& fnode) {
+  for (const auto& e : fnode.extents) {
+    if (e.bdev >= BlueFS::MAX_BDEV) {
+      continue;
+    }
+    BlockSet one;
+    one.insert(e.offset, e.length);
+    st.owned[e.bdev].subtract(one);
+  }
+}
+
+// Takes one extent for the file `ino`, and reports what is wrong with it: a
+// device that does not exist or is not attached, an extent that is not
+// aligned or that reaches past the end of its device, and a block that a
+// file refers to as well.
+void claim_extent(BlueFS& fs, JournalState& st, uint64_t ino, const bluefs_extent_t& e,
+                  Findings& findings) {
+  const std::string who = "ino " + std::to_string(ino) + ": ";
+  if (e.bdev >= BlueFS::MAX_BDEV) {
+    findings.error(who + "extent " + format_extent(e) + " is on a device that does not exist");
+    return;
+  }
+  BlockDevice* bdev = fs.get_block_device(e.bdev);
+  if (bdev == nullptr) {
+    findings.error(who + "extent " + format_extent(e) + " is on a device that is not attached");
+    return;
+  }
+  const uint64_t block_size = bdev->get_block_size();
+  if ((e.offset & (block_size - 1)) != 0 || (e.length & (block_size - 1)) != 0) {
+    findings.error(who + "extent " + format_extent(e) + " is not aligned to the block size " +
+                   std::to_string(block_size));
+  }
+  if (e.offset + e.length > bdev->get_size()) {
+    findings.error(who + "extent " + format_extent(e) + " reaches past the end of the device, " +
+                   std::to_string(bdev->get_size()) + " bytes");
+  }
+  if (st.owned[e.bdev].intersects(e.offset, e.length)) {
+    for (const auto& [other_ino, other] : st.files) {
+      bool overlaps = false;
+      for (const auto& o : other.extents) {
+        if (o.bdev == e.bdev && o.offset < e.offset + e.length && e.offset < o.offset + o.length) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (!overlaps) {
+        continue;
+      }
+      if (other_ino == ino) {
+        findings.error(who + "extent " + format_extent(e) + " overlaps another of its extents");
+      } else {
+        findings.error(who + "extent " + format_extent(e) + " overlaps ino " +
+                       std::to_string(other_ino));
+      }
+      break;
+    }
+  }
+  st.owned[e.bdev].insert(e.offset, e.length);
+}
+
+void claim_extents(BlueFS& fs, JournalState& st, const bluefs_fnode_t& fnode,
+                   Findings& findings) {
+  for (const auto& e : fnode.extents) {
+    claim_extent(fs, st, fnode.ino, e, findings);
+  }
+}
+
+bool all_zero(const ceph::bufferlist& bl) {
+  const char* data = bl.c_str();
+  for (unsigned i = 0; i < bl.length(); i++) {
+    if (data[i] != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// What a walk of the journal found.
+struct JournalSummary {
+  uint64_t transactions = 0;
+  uint64_t last_seq = 0;
+  uint64_t end = 0;  // where the journal ends, as an offset in it
+  std::string end_reason;
+};
+
+// Walks the journal of the volume from its start: it verifies every
+// transaction and applies its operations to `st`. Returns 0, or a negative
+// errno when the journal cannot be read.
+int walk_journal(BlueFS& fs, const bluefs_super_t& super, JournalState& st, Findings& findings,
+                 JournalSummary* summary) {
+  const uint64_t block_size = super.block_size;
+  uint64_t pos = 0;
+  uint64_t expected_seq = 1;
+  while (true) {
+    summary->end = pos;
+    ceph::bufferlist block;
+    const int64_t got = read_extents(fs, st.files[1].extents, pos, block_size, &block);
+    if (got < 0) {
+      return static_cast<int>(got);
+    }
+    if (static_cast<uint64_t>(got) < block_size) {
+      summary->end_reason = "the journal's extents end";
+      return 0;
+    }
+    if (all_zero(block)) {
+      summary->end_reason = "unused space";
+      return 0;
+    }
+
+    // The head of a transaction: the encoding version, the compatibility
+    // version and the length of what follows them; the uuid and the sequence
+    // number of the volume; the length of the operations.
+    __u8 version = 0;
+    __u8 compat = 0;
+    __u32 len = 0;
+    __u32 op_len = 0;
+    uuid_d uuid;
+    uint64_t seq = 0;
+    bool head_ok = true;
+    try {
+      auto p = block.cbegin();
+      decode(version, p);
+      decode(compat, p);
+      decode(len, p);
+      decode(uuid, p);
+      decode(seq, p);
+      decode(op_len, p);
+      head_ok = len >= 32 && len - 32 == op_len;
+    } catch (const ceph::buffer::error&) {
+      head_ok = false;
+    }
+    const bool ours = head_ok && uuid == super.uuid;
+    if (!ours || seq != expected_seq) {
+      if (summary->transactions == 0) {
+        findings.error("the journal does not start with a transaction of this volume");
+        summary->end_reason = "no transaction";
+      } else if (ours && seq > expected_seq) {
+        findings.error("sequence gap at " + hex(pos) + ": expected seq " +
+                       std::to_string(expected_seq) + ", found " + std::to_string(seq));
+        summary->end_reason = "a sequence gap";
+      } else {
+        summary->end_reason = "the next block is not a transaction of this journal";
+      }
+      return 0;
+    }
+
+    // A transaction is its head and, after it, the operations and their CRC.
+    const uint64_t total = 6 + static_cast<uint64_t>(len);
+    ceph::bufferlist record;
+    const int64_t rec_got = read_extents(fs, st.files[1].extents, pos, total, &record);
+    if (rec_got < 0) {
+      return static_cast<int>(rec_got);
+    }
+    if (static_cast<uint64_t>(rec_got) < total) {
+      findings.warning("transaction seq " + std::to_string(seq) + " at " + hex(pos) +
+                       " is incomplete: it takes " + std::to_string(total) +
+                       " bytes and the journal has " + std::to_string(rec_got));
+      summary->end_reason = "an incomplete transaction";
+      return 0;
+    }
+    ceph::bufferlist ops;
+    uint32_t crc = 0;
+    try {
+      auto p = record.cbegin();
+      decode(version, p);
+      decode(compat, p);
+      decode(len, p);
+      decode(uuid, p);
+      decode(seq, p);
+      decode(op_len, p);
+      p.copy(op_len, ops);
+      decode(crc, p);
+    } catch (const ceph::buffer::error& e) {
+      findings.error("transaction seq " + std::to_string(seq) + " at " + hex(pos) +
+                     " is malformed: " + e.what());
+      summary->end_reason = "a malformed transaction";
+      return 0;
+    }
+    if (ops.crc32c(-1) != crc) {
+      findings.error("transaction seq " + std::to_string(seq) + " at " + hex(pos) +
+                     " has a bad CRC: stored " + hex(crc) + ", computed " + hex(ops.crc32c(-1)));
+      summary->end_reason = "a transaction with a bad CRC";
+      return 0;
+    }
+
+    uint64_t next_pos = p2roundup(pos + total, block_size);
+    uint64_t next_seq = seq + 1;
+    bool stop = false;
+    try {
+      auto p = ops.cbegin();
+      while (!p.end() && !stop) {
+        __u8 op = 0;
+        decode(op, p);
+        switch (op) {
+          case bluefs_transaction_t::OP_INIT:
+            break;
+          case bluefs_transaction_t::OP_JUMP: {
+            uint64_t jump_seq = 0;
+            uint64_t offset = 0;
+            decode(jump_seq, p);
+            decode(offset, p);
+            if (offset < next_pos || (offset & (block_size - 1)) != 0) {
+              findings.error("transaction seq " + std::to_string(seq) + " jumps to " +
+                             hex(offset) + ", which is not a block at or after it");
+              stop = true;
+              break;
+            }
+            next_pos = offset;
+            // The transaction after the jump is the one the jump names.
+            next_seq = jump_seq + 1;
+            break;
+          }
+          case bluefs_transaction_t::OP_JUMP_SEQ: {
+            uint64_t jump_seq = 0;
+            decode(jump_seq, p);
+            next_seq = jump_seq + 1;
+            break;
+          }
+          case bluefs_transaction_t::OP_ALLOC_ADD:
+          case bluefs_transaction_t::OP_ALLOC_RM: {
+            // Records of allocations, which the journal no longer uses.
+            __u8 id = 0;
+            uint64_t offset = 0;
+            uint64_t length = 0;
+            decode(id, p);
+            decode(offset, p);
+            decode(length, p);
+            break;
+          }
+          case bluefs_transaction_t::OP_DIR_LINK: {
+            std::string dirname;
+            std::string filename;
+            uint64_t ino = 0;
+            decode(dirname, p);
+            decode(filename, p);
+            decode(ino, p);
+            st.dirs[dirname][filename] = ino;
+            break;
+          }
+          case bluefs_transaction_t::OP_DIR_UNLINK: {
+            std::string dirname;
+            std::string filename;
+            decode(dirname, p);
+            decode(filename, p);
+            st.dirs[dirname].erase(filename);
+            break;
+          }
+          case bluefs_transaction_t::OP_DIR_CREATE: {
+            std::string dirname;
+            decode(dirname, p);
+            st.dirs[dirname];
+            break;
+          }
+          case bluefs_transaction_t::OP_DIR_REMOVE: {
+            std::string dirname;
+            decode(dirname, p);
+            st.dirs.erase(dirname);
+            break;
+          }
+          case bluefs_transaction_t::OP_FILE_UPDATE: {
+            bluefs_fnode_t fnode;
+            decode(fnode, p);
+            const auto it = st.files.find(fnode.ino);
+            if (it != st.files.end()) {
+              release_extents(st, it->second);
+            }
+            st.files[fnode.ino] = fnode;
+            claim_extents(fs, st, st.files[fnode.ino], findings);
+            break;
+          }
+          case bluefs_transaction_t::OP_FILE_UPDATE_INC: {
+            bluefs_fnode_delta_t delta;
+            decode(delta, p);
+            bluefs_fnode_t& fnode = st.files[delta.ino];
+            if (delta.offset != fnode.allocated && !delta.extents.empty()) {
+              findings.error("transaction seq " + std::to_string(seq) +
+                             " adds extents to ino " + std::to_string(delta.ino) +
+                             " that do not continue the file");
+            }
+            fnode.ino = delta.ino;
+            fnode.mtime = delta.mtime;
+            fnode.size = delta.size;
+            fnode.encoding = delta.encoding;
+            fnode.content_size = delta.content_size;
+            for (const auto& e : delta.extents) {
+              claim_extent(fs, st, delta.ino, e, findings);
+            }
+            fnode.claim_extents(delta.extents);
+            break;
+          }
+          case bluefs_transaction_t::OP_FILE_REMOVE: {
+            uint64_t ino = 0;
+            decode(ino, p);
+            const auto it = st.files.find(ino);
+            if (it != st.files.end()) {
+              release_extents(st, it->second);
+              st.files.erase(it);
+            }
+            break;
+          }
+          default:
+            findings.error("transaction seq " + std::to_string(seq) +
+                           " has the unrecognized operation " +
+                           std::to_string(static_cast<int>(op)));
+            stop = true;
+            break;
+        }
+      }
+    } catch (const ceph::buffer::error& e) {
+      findings.error("transaction seq " + std::to_string(seq) + " at " + hex(pos) +
+                     " is malformed: " + e.what());
+      stop = true;
+    }
+    if (stop) {
+      summary->end_reason = "a transaction that could not be applied";
+      return 0;
+    }
+
+    ++summary->transactions;
+    summary->last_seq = seq;
+    pos = next_pos;
+    expected_seq = next_seq;
+  }
+}
+
 int cmd_fsck(const Options& o, std::ostream& out) {
-  // BlueFS has no checks beyond the ones mount performs, and nothing to
-  // repair: a volume that mounts is as consistent as BlueFS can tell.
+  // fsck does not mount the volume. It reads the superblock and walks the
+  // journal itself: so that it reports what it finds instead of the first
+  // thing that stops a mount, and so that it can check a volume whose
+  // journal a mount would refuse.
   Session s(o, true);
-  int r = s.mount();
+  BlueFS& fs = s.fs();
+  int r = s.add_devices();
   if (r < 0) {
     return r;
   }
-  r = s.fs().fsck();
-  if (r == 0) {
-    out << "fsck success" << std::endl;
+  Findings findings(out);
+  bluefs_super_t super;
+  r = read_super(fs, &super);
+  if (r == -ENODATA) {
+    out << "there is no BlueFS superblock on the db device" << std::endl;
+    return 1;
   }
-  return r;
+  if (r < 0) {
+    out << "superblock: " << (r == -EIO ? "bad CRC" : cpp_strerror(r)) << std::endl;
+    return r == -EIO ? 1 : r;
+  }
+  out << "superblock: seq " << super.seq << ", block size " << super.block_size
+      << ", journal of " << super.log_fnode.size << " bytes in "
+      << super.log_fnode.extents.size() << " extents" << std::endl;
+
+  // The devices have to be the ones the volume was written with.
+  const bluefs_layout_t given = given_layout(o);
+  if (super.memorized_layout) {
+    const bluefs_layout_t& recorded = *super.memorized_layout;
+    const bool lacks_db = recorded.dedicated_db && !given.dedicated_db;
+    const bool lacks_wal = recorded.dedicated_wal && !given.dedicated_wal;
+    if (lacks_db || lacks_wal) {
+      out << "the volume has a dedicated " << (lacks_db ? "db" : "wal")
+          << " device, which was not given" << std::endl;
+      return -ENODEV;
+    }
+    if (!(recorded == given)) {
+      findings.error("the volume was written with another layout of devices");
+    }
+  }
+
+  JournalState st;
+  st.files[1] = super.log_fnode;
+  claim_extents(fs, st, st.files[1], findings);
+  JournalSummary summary;
+  r = walk_journal(fs, super, st, findings, &summary);
+  if (r < 0) {
+    return r;
+  }
+  out << "journal: " << summary.transactions << " transactions, seq 1.." << summary.last_seq
+      << ", ends at " << hex(summary.end) << " (" << summary.end_reason << ")" << std::endl;
+
+  // What the journal leaves behind: every file a directory links to, and no
+  // other, and no link to a file it does not describe.
+  std::map<uint64_t, unsigned> links;
+  for (const auto& [dir, entries] : st.dirs) {
+    for (const auto& [name, ino] : entries) {
+      if (st.files.count(ino) == 0) {
+        findings.error(dir + "/" + name + " links to ino " + std::to_string(ino) +
+                       ", which the journal does not describe");
+      }
+      ++links[ino];
+    }
+  }
+  for (const auto& [ino, fnode] : st.files) {
+    if (ino == 1) {
+      continue;  // the journal itself
+    }
+    if (links[ino] == 0) {
+      findings.error("ino " + std::to_string(ino) + " holds " + std::to_string(fnode.size) +
+                     " bytes in " + std::to_string(fnode.extents.size()) +
+                     " extents, and no directory links to it: its blocks are allocated and "
+                     "nothing can reach them");
+    }
+  }
+  out << "files: " << st.files.size() - 1 << ", directories: " << st.dirs.size() << std::endl;
+
+  if (findings.errors() == 0) {
+    out << "fsck success" << std::endl;
+    return 0;
+  }
+  out << "fsck: " << findings.errors() << " errors, " << findings.warnings() << " warnings";
+  if (findings.hidden() > 0) {
+    out << ", " << findings.hidden() << " more not shown";
+  }
+  out << std::endl;
+  return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -788,6 +1616,51 @@ int export_file(BlueFS& fs, const std::string& dir, const std::string& name,
   return 0;
 }
 
+// Finds the file `arg` names: <dir>/<name>, or <name> in any directory.
+// Returns 0 or -ENOENT; a bare name that is in several directories is a
+// usage error.
+int resolve_file(BlueFS& fs, const std::string& arg, std::string* dir, std::string* name) {
+  const size_t slash = arg.rfind('/');
+  if (slash != std::string::npos) {
+    *dir = arg.substr(0, slash);
+    *name = arg.substr(slash + 1);
+    uint64_t size = 0;
+    return fs.stat(*dir, *name, &size, nullptr);
+  }
+  std::vector<std::string> dirs;
+  int r = fs.readdir("", &dirs);
+  if (r < 0) {
+    return r;
+  }
+  std::vector<std::string> found;
+  for (const std::string& d : dirs) {
+    if (d == "." || d == "..") {
+      continue;
+    }
+    std::vector<std::string> names;
+    r = fs.readdir(d, &names);
+    if (r < 0) {
+      return r;
+    }
+    if (std::find(names.begin(), names.end(), arg) != names.end()) {
+      found.push_back(d);
+    }
+  }
+  if (found.empty()) {
+    return -ENOENT;
+  }
+  if (found.size() > 1) {
+    std::string list;
+    for (const std::string& d : found) {
+      list += (list.empty() ? "" : ", ") + d + "/" + arg;
+    }
+    throw UsageError(arg + " is in several directories: " + list + "; give <dir>/<name>");
+  }
+  *dir = found.front();
+  *name = arg;
+  return 0;
+}
+
 int cmd_export(const Options& o, std::ostream& out) {
   if (o.out_dir.empty()) {
     throw UsageError("bluefs-export needs --out-dir");
@@ -798,37 +1671,40 @@ int cmd_export(const Options& o, std::ostream& out) {
     return r;
   }
   BlueFS& fs = s.fs();
-  std::vector<std::string> dirs;
-  r = fs.readdir("", &dirs);
-  if (r < 0) {
-    return r;
+  std::vector<std::pair<std::string, std::string>> files;
+  if (o.args.empty()) {
+    r = for_each_file(fs, {},
+                      [&](const std::string& dir, const std::string& name, const bluefs_fnode_t&) {
+                        files.emplace_back(dir, name);
+                      });
+    if (r < 0) {
+      return r;
+    }
+  } else {
+    for (const std::string& arg : o.args) {
+      std::string dir;
+      std::string name;
+      r = resolve_file(fs, arg, &dir, &name);
+      if (r < 0) {
+        return r;
+      }
+      files.emplace_back(dir, name);
+    }
   }
   if (::access(o.out_dir.c_str(), F_OK) != 0 && ::mkdir(o.out_dir.c_str(), 0755) < 0) {
     return -errno;
   }
-  for (const std::string& dir : dirs) {
-    if (dir[0] == '.') {
-      continue;
-    }
-    out << dir << "/" << std::endl;
-    std::vector<std::string> names;
-    r = fs.readdir(dir, &names);
-    if (r < 0) {
-      return r;
-    }
+  // The files keep the directories they have in the volume: a database is
+  // <out-dir>/db, its write-ahead log <out-dir>/db.wal.
+  for (const auto& [dir, name] : files) {
     const std::string full = o.out_dir + "/" + dir;
     if (::access(full.c_str(), F_OK) != 0 && ::mkdir(full.c_str(), 0755) < 0) {
       return -errno;
     }
-    for (const std::string& name : names) {
-      if (name[0] == '.') {
-        continue;
-      }
-      out << dir << "/" << name << std::endl;
-      r = export_file(fs, dir, name, full + "/" + name);
-      if (r < 0) {
-        return r;
-      }
+    out << dir << "/" << name << std::endl;
+    r = export_file(fs, dir, name, full + "/" + name);
+    if (r < 0) {
+      return r;
     }
   }
   return 0;
@@ -1094,7 +1970,13 @@ int run(int argc, const char* const* argv, std::ostream& out, std::ostream& err)
       throw UsageError("no command");
     }
     int r = 0;
-    if (o.command == "bluefs-super-dump") {
+    if (o.command == "mkfs") {
+      r = cmd_mkfs(o, out);
+    } else if (o.command == "ls") {
+      r = cmd_ls(o, out);
+    } else if (o.command == "stat") {
+      r = cmd_stat(o, out);
+    } else if (o.command == "bluefs-super-dump") {
       r = cmd_super_dump(o, out);
     } else if (o.command == "bluefs-log-dump") {
       r = cmd_log_dump(o, out);
@@ -1137,8 +2019,11 @@ int run(int argc, const char* const* argv, std::ostream& out, std::ostream& err)
     } else {
       throw UsageError("unknown command " + o.command);
     }
-    if (r < 0) {
-      err << o.command << " failed: " << cpp_strerror(r) << std::endl;
+    if (r != 0) {
+      // A command that reports findings returns 1; a failure returns an errno.
+      if (r < 0) {
+        err << o.command << " failed: " << cpp_strerror(r) << std::endl;
+      }
       status = 1;
     }
   } catch (const UsageError& e) {
