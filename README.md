@@ -64,8 +64,10 @@ replays at mount.
 ## Command-line tool
 
 `bluefs-tool` runs the commands that Ceph's `ceph-bluestore-tool` and its
-admin socket offer for BlueFS. It works on a volume that no BlueFS has open:
-a device is locked while one has it.
+admin socket offer for BlueFS, and four of its own. It works on a volume that
+no BlueFS has open: a device is locked while one has it. A walk through the
+commands, on a database that RocksDB keeps on a BlueFS volume, is in
+[TUTORIAL.md](TUTORIAL.md), in Chinese.
 
 ```sh
 bluefs-tool --dev /path/to/main [--db-dev <path>] [--wal-dev <path>] <command>
